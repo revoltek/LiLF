@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-import sys, os, glob, argparse
+import sys, os, glob, argparse, gzip, shutil, subprocess
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import numpy as np
 import lsmtool as lsm
@@ -191,12 +191,12 @@ use_idg = args.idg
 exclude_pointings = args.exclude_pointing if args.exclude_pointing else []
 
 if not pathdir:
-    logger.error('Provide a path (-p) where to look for LBA observations.')
-    sys.exit()
+    print('ERROR: Provide a path (-p) where to look for LBA observations.')
+    sys.exit(1)
 
 if coords is None:
-    logger.error('Provide RA and DEC (--radec) in deg where to shift the phase centre.')
-    sys.exit()
+    print('ERROR: Provide RA and DEC (--radec) in deg where to shift the phase centre.')
+    sys.exit(1)
 
 target_ra = coords[0]
 target_dec = coords[1]
@@ -215,6 +215,12 @@ else:
     sign = '+' if sc.dec.degree >= 0 else '-'
     targetname = f'J{ra_h:02d}{ra_m:02d}{sign}{dec_d:02d}{dec_m:02d}'
 
+# -p is only read: the working directory must not overlap with it (checked before creating anything)
+workdir, pdir = Path(targetname).resolve(), Path(pathdir).resolve()
+if pdir == workdir or pdir in workdir.parents or workdir in pdir.parents:
+    print(f'ERROR: -p ({pdir}) overlaps with the working directory ({workdir}).')
+    sys.exit(1)
+
 if not os.path.exists(targetname):
     os.system(f'mkdir {targetname}')
 os.chdir(str(targetname))
@@ -225,12 +231,6 @@ s = lib_util.Scheduler(log_dir=logger_obj.log_dir, dry = False)
 w = lib_util.Walker('pipeline-extract.walker')
 warnings.filterwarnings('ignore', category=astropy.wcs.FITSFixedWarning)
 cosmo = FlatLambdaCDM(H0=70, Om0=0.3)
-
-_workdir = Path(os.getcwd()).resolve()
-_pdir    = Path(pathdir).resolve()
-if _pdir == _workdir or _workdir in _pdir.parents or _pdir in _workdir.parents:
-    logger.error(f'FATAL: The directory specified with -p ({_pdir}) overlaps with the working directory ({_workdir}). These must be completely separate paths.')
-    sys.exit(1)
 
 parset = lib_util.getParset()
 parset_dir = parset.get('LOFAR_extract','parset_dir')
@@ -355,14 +355,13 @@ with ThreadPoolExecutor(max_workers=n_threads) as pool:
 if len(close_pointings): # only write if we find something
     with open('pointinglist.txt', 'w') as f:
         f.write('\n'.join(close_pointings))
+elif not os.path.exists('pointinglist.txt'):
+    logger.error(f'No pointing in {pathdir} covers the target (beam cut {beam_cut}) and no previous pointinglist.txt exists: nothing to extract.')
+    sys.exit(1)
 else:
-    # Fall back to a pre-existing pointinglist.txt (e.g. from a previous run), if any.
-    try:
-        with open('pointinglist.txt', 'r') as f:
-            close_pointings = f.readlines()
-            close_pointings = [line.rstrip() for line in close_pointings]
-    except FileNotFoundError:
-        close_pointings = []
+    with open('pointinglist.txt', 'r') as f:
+        close_pointings = f.readlines()
+        close_pointings = [line.rstrip() for line in close_pointings]
 
 if exclude_pointings:
     excluded_found = [p for p in close_pointings if p in exclude_pointings]
@@ -404,21 +403,22 @@ with w.if_todo('cleaning'):
     os.makedirs('mss-extract/shiftavg')
 
     for i, p in enumerate(close_pointings):
-        os.makedirs('extract-files/init/'+p)
-        os.system(f'cp {str(pathdir)}/{p}/wideDDS-c0-MFS-image-pb.fits extract-files/init/{p}')  # copy ddcal images
-        os.system(f'cp {str(pathdir)}/{p}/wideDDS-c0-0*-model-fpb.fits extract-files/init/{p}')  # copy models
-        os.system(f'cp {str(pathdir)}/{p}/interp.h5* extract-files/init/{p}')  # copy final dde sols
-        os.system(f'cp {str(pathdir)}/{p}/facetsS-c0.reg extract-files/init/{p}')  # copy facet file
-        if Path(f'extract-files/init/{p}/interp.h5.gz').exists():
-            s.add(f' gunzip extract-files/init/{p}/interp.h5.gz')
-            s.run(check=True)
+        src, dst = Path(pathdir) / p, Path('extract-files/init') / p  # files in src are only read, never modified
+        dst.mkdir(parents=True, exist_ok=True)
+        for f in [src / 'wideDDS-c0-MFS-image-pb.fits', src / 'facetsS-c0.reg', *src.glob('wideDDS-c0-0*-model-fpb.fits')]:
+            shutil.copyfile(f, dst / f.name)  # copy ddcal image, facet file and models (content only)
+        if (src / 'interp.h5').exists():  # copy final dde sols, uncompressing only the local copy
+            shutil.copyfile(src / 'interp.h5', dst / 'interp.h5')
+        else:
+            with gzip.open(src / 'interp.h5.gz') as fin, open(dst / 'interp.h5', 'wb') as fout:
+                shutil.copyfileobj(fin, fout)
         lib_util.check_rm('mss-extract/'+p)
         if not os.path.exists('mss-extract/'+p):
             logger.info(f'Uncompressing .MS files of {p}...')
             os.makedirs('mss-extract/' + p)
-            tgz_file = Path(pathdir) / p / f'{p}.tgz'
+            tgz_file = src / f'{p}.tgz'
             if tgz_file.exists():
-                os.system(f'tar -xzf {tgz_file} -C mss-extract/{p}')
+                subprocess.run(['tar', '-xzf', tgz_file, '-C', f'mss-extract/{p}'], check=True)
 
 if not extractreg:
     for p in close_pointings:
@@ -540,7 +540,11 @@ for p in close_pointings:
                 f'shift.phasecenter=[{center[0]}deg,{center[1]}deg] avg.freqstep=8 avg.timestep={t_avg_factor}',
                 log=p+'$nameMS_shiftavg.log', commandType='DP3')
 
-    MSs_extract = lib_ms.AllMSs( glob.glob('mss-extract/shiftavg/'+p+'_*.MS-extract'), s )
+    try:
+        MSs_extract = lib_ms.AllMSs( glob.glob('mss-extract/shiftavg/'+p+'_*.MS-extract'), s )
+    except RuntimeError as e:
+        logger.warning(f'Pointing {p}: {e} Skipping this pointing.')
+        continue
 
     with w.if_todo('beamcorr_'+p):
         logger.info('Correcting beam...')
@@ -890,4 +894,5 @@ with open(logfile, 'r') as f:
             logger.info('It contains the compact-source-subtracted visibilities.')
         else:
             logger.info(f'Nominal and high resolution images are in the extract-images/ directory of {targetname}.')
+
 
