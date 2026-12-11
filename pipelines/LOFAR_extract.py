@@ -43,6 +43,7 @@ def clean(p, MSs, res='normal', size=[1, 1], empty=False, userReg=None, apply_be
     imsize[1] += imsize[1] % 2
     if imsize[0] < 256: imsize[0] = 256
     if imsize[1] < 256: imsize[1] = 256
+    if apply_beam: imsize[0] = imsize[1]
 
     logger.debug('Image size: ' + str(imsize) + ' - Pixel scale: ' + str(pixscale))
 
@@ -85,14 +86,8 @@ def clean(p, MSs, res='normal', size=[1, 1], empty=False, userReg=None, apply_be
                                  weight=weight, niter=10000, no_update_model_required='', minuv_l=30, maxuv_l=maxuv_l,
                                  mgain=0.85, parallel_deconvolution=512, auto_threshold=5, join_channels='',
                                  fit_spectral_pol=3, channels_out=ch_out, deconvolution_channels=3, baseline_averaging='',**arg_dict)
-            # New mask method using Makemask.py
-            mask = imagename + '-MFS-image.fits'
-            try:
-                os.system(f'MakeMask.py --RestoredIm {mask} --Th 5 --Box 150,5')
-            except:
-                logger.warning('Fail to create mask for %s.' % imagename + '-MFS-image.fits')
-                return
-            lib_img.blank_image_reg(mask + '.mask.fits', userReg, inverse=False, blankval=1.)
+            mask = imagename + '-MFS-image.fits.mask.fits'  # 5 sigma mask + user region
+            lib_img.Image(imagename + '-MFS-image.fits', userReg=userReg).makeMask(threshpix=5, rmsbox=(150, 5), maskname=mask)
 
         # clean 2
         # TODO: add deconvolution_channels when bug fixed
@@ -115,7 +110,6 @@ def clean(p, MSs, res='normal', size=[1, 1], empty=False, userReg=None, apply_be
             imagenameM = f'img/J{ra_h:02d}{ra_m:02d}{sign}{dec_d:02d}{dec_m:02d}'
 
         if apply_beam:
-            imsize[0] = imsize[1]
             arg_dict['use_idg'] = ''
             arg_dict['idg_mode'] = 'cpu'
             arg_dict['grid_with_beam'] = ''
@@ -130,9 +124,9 @@ def clean(p, MSs, res='normal', size=[1, 1], empty=False, userReg=None, apply_be
             if update_model:
                 arg_dict['do_predict'] = True
         if userReg:
-            arg_dict['reuse_psf'] = imagename
-            arg_dict['reuse_dirty'] = imagename
-            arg_dict['fits_mask'] = mask + '.mask.fits'
+            if not apply_beam:  # clean 1 is not gridded with the beam: its psf/dirty cannot be reused
+                arg_dict.update(reuse_psf=imagename, reuse_dirty=imagename)
+            arg_dict['fits_mask'] = mask
         if fits_mask:
             arg_dict['fits_mask'] = fits_mask
 
@@ -180,13 +174,13 @@ ztarget = args.redshift
 targetname = args.name
 beam_cut = args.beamcut
 no_selfcal = args.noselfcal
-extractreg = args.extreg
-userReg = args.maskreg
+extractreg = os.path.abspath(args.extreg) if args.extreg else None  # regions: resolve NOW, before any os.chdir()
+userReg = os.path.abspath(args.maskreg) if args.maskreg else None
 ampcal = args.ampcal
 ampSolMode = args.ampsol
 phSolMode = args.phsol
 maxniter = args.maxniter
-subtract_reg_file = args.subreg
+subtract_reg_file = os.path.abspath(args.subreg) if args.subreg else None
 use_idg = args.idg
 exclude_pointings = args.exclude_pointing if args.exclude_pointing else []
 
@@ -264,19 +258,15 @@ if ampSolMode not in ['diagonal', 'fulljones']:
     sys.exit()
 
 if userReg is not None:
-    if not extreg:
+    if not extractreg:
         logger.error('To specify a mask region, an extraction region must also be provided.')
         sys.exit()
-    else:
-        userReg = str(mask_reg)
-        logger.info("A mask for cleaning was provided.")
+    logger.info(f"A mask for cleaning was provided: {userReg}")
 
 if subtract_reg_file is not None:
-    if not extreg:
-        logger.error('To specify a mask region, an extraction region must also be provided.')
+    if not extractreg:
+        logger.error('To specify a subtraction region, an extraction region must also be provided.')
         sys.exit()
-    else:
-        ext = 0
 
 ext_region_extent = 0.25 #deg. This is where we start to get pointings, then we can increase the radius depending on the flux density threshold.
 
@@ -286,8 +276,7 @@ else:
     sourcesub = False
 
 if extractreg:
-    os.system(f'cp ../{extractreg} .')
-    target_reg_file = str(extractreg)
+    target_reg_file = extractreg
     logger.info('Extraction region provided. No automatic region will be drawn...')
 else:
     logger.info('Extraction region not set by the user. It will be created automatically.')
@@ -344,7 +333,7 @@ def _check_pointing(dir_path):
         return str(dir_path).split('/')[-1]
     return None
 
-n_threads = min(16, len(list_dirs))
+n_threads = max(1, min(16, len(list_dirs)))
 with ThreadPoolExecutor(max_workers=n_threads) as pool:
     futures = {pool.submit(_check_pointing, d): d for d in list_dirs}
     for fut in as_completed(futures):
@@ -501,7 +490,6 @@ for p in close_pointings:
 
         # # if we have subtract reg, unmask that part again to predict+subtract it.
         if subtract_reg_file:
-            os.system(f'cp ../{subtract_reg_file} .')
             logger.info(f"Re-adding sources in subtract-region {subtract_reg_file} to subtraction model.")
             lib_img.blank_image_reg(outmask, subtract_reg_file, inverse=False, blankval=1.)
 
