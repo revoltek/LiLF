@@ -478,20 +478,21 @@ for p in close_pointings:
         # # Add mock MODEL column to avoid DDFacet overflow
         #MSs.run('addcol2ms.py -m $pathMS -c MODEL_DATA', log='$nameMS_addmodelcol.log', commandType='python')
 
-        # Predict+corrupt in MODEL_DATA of everything BUT the calibrator
-        inmask = f'extract-files/init/{p}/wideDDS-c0-MFS-image-pb_mask-ddcal.fits'
-        outmask = inmask + '.mask'
-        lib_img.blank_image_reg(inmask, target_reg_file, outfile=outmask, inverse=False, blankval=0.)
-
-        for im in glob.glob(f'extract-files/init/{p}/wideDDS-c0-0*model-fpb.fits'):
-            wideDDSext = im.replace('wideDDS', 'wideDDSext')
-            os.system('cp %s %s' % (im, wideDDSext))
-            lib_img.blank_image_reg(wideDDSext, target_reg_file, blankval=0.)
-
-        # # if we have subtract reg, unmask that part again to predict+subtract it.
+        # Predict+corrupt in MODEL_DATA of everything BUT the target: blank the model inside the extraction region
         if subtract_reg_file:
             logger.info(f"Re-adding sources in subtract-region {subtract_reg_file} to subtraction model.")
-            lib_img.blank_image_reg(outmask, subtract_reg_file, inverse=False, blankval=1.)
+        for im in glob.glob(f'extract-files/init/{p}/wideDDS-c0-0*model-fpb.fits'):
+            wideDDSext = im.replace('wideDDS', 'wideDDSext')
+            shutil.copyfile(im, wideDDSext)
+            lib_img.blank_image_reg(wideDDSext, target_reg_file, blankval=0.)
+            # if we have a subtract reg, put back the original model there, so that it is predicted and subtracted too
+            if subtract_reg_file:
+                wideDDSsub = im.replace('wideDDS', 'wideDDSsub')  # original model only inside the subtract region
+                lib_img.blank_image_reg(im, subtract_reg_file, outfile=wideDDSsub, inverse=True, blankval=0.)
+                with fits.open(wideDDSext, mode='update') as fext, fits.open(wideDDSsub) as fsub:
+                    insub = fsub[0].data != 0
+                    fext[0].data[insub] = fsub[0].data[insub]
+                os.remove(wideDDSsub)
 
         h5init = h5parm(dde_h5parm)
         solset_dde = h5init.getSolset('sol000')
